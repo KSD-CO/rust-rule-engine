@@ -260,10 +260,7 @@ impl Unifier {
         match expr {
             Expression::Variable(var) => {
                 // Unbound variable - cannot match
-                if !bindings.is_bound(var) {
-                    return Ok(false);
-                }
-                Ok(true)
+                Ok(bindings.is_bound(var))
             }
 
             Expression::Field(field_name) => {
