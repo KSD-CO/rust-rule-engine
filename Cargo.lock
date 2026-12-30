@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "rust-rule-engine"
-version = "1.21.10"
+version = "1.21.11"
 dependencies = [
  "chrono",
  "criterion",

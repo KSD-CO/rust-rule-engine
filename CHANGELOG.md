@@ -2,6 +2,18 @@
 
 All notable changes to rust-rule-engine will be documented in this file.
 
+## [1.21.11] - 2026-12-30
+
+### Fixed - 🔁 Circular justifications kept logical facts alive
+
+After the last external premise was retracted, facts that only justified each other (`C → D → C`) stayed in working memory and were still reported as justified (#112).
+
+- `TruthMaintenanceSystem::retract_with_cascade` now keeps a dependent fact only if its support can be traced back to a fact outside the cascade. Cycles with other external support are unaffected.
+- `TruthMaintenanceSystem::has_valid_justification` uses the same rule. It now follows premises transitively, so it costs more on long derivation chains.
+- The cascade is no longer recursive, so very long derivation chains no longer overflow the stack.
+
+No public API signatures changed. `Justification::is_valid` still checks direct premises only.
+
 ## [1.21.7]
 
 ### Fixed - 🔒 CodeQL security alerts

@@ -122,7 +122,7 @@ More runnable examples are in [`examples/`](examples/README.md), grouped by topi
 
 ## What's New
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete version history. Latest: **v1.21.7** — fixed CodeQL security alerts (cleartext-logging false positives, workflow token permissions) and reorganized this README.
+See [CHANGELOG.md](CHANGELOG.md) for the complete version history. Latest: **v1.21.11** — fixed the RETE truth maintenance system (TMS) keeping facts alive when they only justified each other in a cycle ([#112](https://github.com/KSD-CO/rust-rule-engine/issues/112)).
 
 ## Contributing
 
