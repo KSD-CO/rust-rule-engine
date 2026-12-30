@@ -21,7 +21,7 @@
 //! ```
 
 use super::working_memory::FactHandle;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 /// Type of justification for a fact
@@ -91,6 +91,10 @@ impl Justification {
 
     /// Check if this justification is still valid
     /// (all premise facts still exist)
+    ///
+    /// This only looks at direct premises. Use
+    /// [`TruthMaintenanceSystem::has_valid_justification`] to also rule out
+    /// circular support.
     pub fn is_valid(&self, retracted_facts: &HashSet<FactHandle>) -> bool {
         // Explicit facts are always valid
         if self.justification_type == JustificationType::Explicit {
@@ -168,6 +172,9 @@ impl TruthMaintenanceSystem {
     /// * `fact_handle` - The derived fact
     /// * `source_rule` - Name of the rule that derived it
     /// * `premise_facts` - Facts that were matched in the rule's WHEN clause
+    ///
+    /// Justifications may form cycles. A cycle does not support itself: its facts
+    /// are retracted once their last support from outside the cycle is gone.
     pub fn add_logical_justification(
         &mut self,
         fact_handle: FactHandle,
@@ -220,50 +227,133 @@ impl TruthMaintenanceSystem {
     }
 
     /// Check if a fact still has valid justifications
-    pub fn has_valid_justification(&self, fact_handle: FactHandle) -> bool {
-        if let Some(just_ids) = self.fact_justifications.get(&fact_handle) {
-            just_ids
-                .iter()
-                .filter_map(|id| self.justifications.get(id))
-                .any(|j| j.is_valid(&self.retracted_facts))
-        } else {
-            false
-        }
-    }
-
-    /// Retract a fact and cascade to dependent facts
     ///
-    /// Returns a list of facts that should be retracted due to cascade
-    pub fn retract_with_cascade(&mut self, fact_handle: FactHandle) -> Vec<FactHandle> {
-        let mut to_retract = Vec::new();
+    /// A logical justification only counts if its premises can be traced back to
+    /// facts that stand on their own. Facts that merely justify each other in a
+    /// cycle are not valid.
+    pub fn has_valid_justification(&self, fact_handle: FactHandle) -> bool {
+        let justifications = self.get_justifications(fact_handle);
+        if justifications
+            .iter()
+            .any(|j| j.justification_type == JustificationType::Explicit)
+        {
+            return true;
+        }
 
-        // Mark this fact as retracted
-        self.retracted_facts.insert(fact_handle);
-        self.logical_facts.remove(&fact_handle);
-        self.explicit_facts.remove(&fact_handle);
-
-        // Find all justifications that depend on this fact
-        if let Some(dependent_just_ids) = self.fact_dependents.get(&fact_handle) {
-            for just_id in dependent_just_ids.clone() {
-                if let Some(justification) = self.justifications.get(&just_id) {
-                    let dependent_fact = justification.fact_handle;
-
-                    // Check if the dependent fact still has other valid justifications
-                    if !self.has_valid_justification(dependent_fact) {
-                        // No valid justifications left → cascade retract
-                        if !self.retracted_facts.contains(&dependent_fact) {
-                            to_retract.push(dependent_fact);
-
-                            // Recursive cascade
-                            let cascaded = self.retract_with_cascade(dependent_fact);
-                            to_retract.extend(cascaded);
-                        }
+        // Collect everything this fact transitively rests on
+        let mut undecided = HashSet::from([fact_handle]);
+        let mut stack = vec![fact_handle];
+        while let Some(fact) = stack.pop() {
+            for justification in self.get_justifications(fact) {
+                for &premise in &justification.premise_facts {
+                    // Facts unknown to the TMS stand on their own until retracted
+                    let is_tracked = self.fact_justifications.contains_key(&premise);
+                    if is_tracked
+                        && !self.retracted_facts.contains(&premise)
+                        && undecided.insert(premise)
+                    {
+                        stack.push(premise);
                     }
                 }
             }
         }
 
-        to_retract
+        let grounded = self.grounded_facts(&undecided);
+        justifications
+            .iter()
+            .any(|j| self.is_grounded(j, &undecided, &grounded))
+    }
+
+    /// Retract a fact and cascade to dependent facts
+    ///
+    /// Dependent facts are kept only if they are still supported by a fact outside
+    /// the cascade, so facts that only justify each other are retracted as well.
+    ///
+    /// Returns a list of facts that should be retracted due to cascade
+    pub fn retract_with_cascade(&mut self, fact_handle: FactHandle) -> Vec<FactHandle> {
+        self.mark_retracted(fact_handle);
+
+        // Collect everything that transitively depends on this fact
+        let mut affected = Vec::new();
+        let mut undecided = HashSet::new();
+        let mut queue = VecDeque::from([fact_handle]);
+        while let Some(fact) = queue.pop_front() {
+            for dependent in self.dependent_facts(fact) {
+                if !self.retracted_facts.contains(&dependent) && undecided.insert(dependent) {
+                    affected.push(dependent);
+                    queue.push_back(dependent);
+                }
+            }
+        }
+
+        let grounded = self.grounded_facts(&undecided);
+        affected.retain(|fact| !grounded.contains(fact));
+        for &fact in &affected {
+            self.mark_retracted(fact);
+        }
+
+        affected
+    }
+
+    /// Record a fact as retracted
+    fn mark_retracted(&mut self, fact_handle: FactHandle) {
+        self.retracted_facts.insert(fact_handle);
+        self.logical_facts.remove(&fact_handle);
+        self.explicit_facts.remove(&fact_handle);
+    }
+
+    /// Facts with a justification that uses the given fact as a premise
+    fn dependent_facts(&self, fact_handle: FactHandle) -> impl Iterator<Item = FactHandle> + '_ {
+        self.fact_dependents
+            .get(&fact_handle)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.justifications.get(id))
+            .map(|j| j.fact_handle)
+    }
+
+    /// Find which `undecided` facts have well-founded support
+    ///
+    /// Starts by assuming none do and adds facts until nothing changes, so a cycle
+    /// cannot support itself. Facts outside `undecided` count as support unless
+    /// they have been retracted.
+    fn grounded_facts(&self, undecided: &HashSet<FactHandle>) -> HashSet<FactHandle> {
+        let mut grounded = HashSet::new();
+        let mut pending: Vec<FactHandle> = undecided.iter().copied().collect();
+
+        while let Some(fact) = pending.pop() {
+            if grounded.contains(&fact) {
+                continue;
+            }
+            let is_supported = self
+                .get_justifications(fact)
+                .into_iter()
+                .any(|j| self.is_grounded(j, undecided, &grounded));
+            if is_supported {
+                grounded.insert(fact);
+                // Dependents may have become supported
+                pending.extend(
+                    self.dependent_facts(fact)
+                        .filter(|f| undecided.contains(f) && !grounded.contains(f)),
+                );
+            }
+        }
+
+        grounded
+    }
+
+    /// Check a justification, counting `undecided` premises only once grounded
+    fn is_grounded(
+        &self,
+        justification: &Justification,
+        undecided: &HashSet<FactHandle>,
+        grounded: &HashSet<FactHandle>,
+    ) -> bool {
+        justification.is_valid(&self.retracted_facts)
+            && justification
+                .premise_facts
+                .iter()
+                .all(|p| !undecided.contains(p) || grounded.contains(p))
     }
 
     /// Remove all justifications for a fact

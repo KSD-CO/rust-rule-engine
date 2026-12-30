@@ -1,5 +1,7 @@
 /// Integration tests for Truth Maintenance System (TMS)
-use rust_rule_engine::rete::{FactValue, IncrementalEngine, TypedFacts};
+use rust_rule_engine::rete::{
+    FactHandle, FactValue, IncrementalEngine, TruthMaintenanceSystem, TypedFacts,
+};
 
 #[test]
 fn test_explicit_facts_not_auto_retracted() {
@@ -272,4 +274,116 @@ fn test_justification_count() {
     let justs = engine.tms().get_justifications(d_handle);
     assert_eq!(justs.len(), 1);
     assert_eq!(justs[0].source_rule, Some("Rule1".to_string()));
+}
+
+/// Builds A -> C -> D plus the back edge D -> C, and returns (engine, a, c, d)
+fn engine_with_cycle() -> (IncrementalEngine, FactHandle, FactHandle, FactHandle) {
+    let mut engine = IncrementalEngine::new();
+    let a = engine.insert_explicit("A".to_string(), TypedFacts::new());
+    let c = engine.insert_logical(
+        "C".to_string(),
+        TypedFacts::new(),
+        "A_C".to_string(),
+        vec![a],
+    );
+    let d = engine.insert_logical(
+        "D".to_string(),
+        TypedFacts::new(),
+        "C_D".to_string(),
+        vec![c],
+    );
+    engine
+        .tms_mut()
+        .add_logical_justification(c, "D_C".to_string(), vec![d]);
+    (engine, a, c, d)
+}
+
+fn assert_alive(engine: &IncrementalEngine, handle: FactHandle, expected: bool) {
+    assert_eq!(engine.working_memory().get(&handle).is_some(), expected);
+    assert_eq!(engine.tms().has_valid_justification(handle), expected);
+}
+
+// Issue #112
+#[test]
+fn test_cycle_retracted_with_last_external_premise() {
+    let (mut engine, a, c, d) = engine_with_cycle();
+    assert_alive(&engine, c, true);
+    assert_alive(&engine, d, true);
+
+    engine.retract(a).unwrap();
+
+    assert_alive(&engine, c, false);
+    assert_alive(&engine, d, false);
+}
+
+#[test]
+fn test_cycle_survives_until_all_external_support_is_gone() {
+    let (mut engine, a, c, d) = engine_with_cycle();
+    let b = engine.insert("B".to_string(), TypedFacts::new());
+    // Support enters through D, so C now depends on the back edge
+    engine
+        .tms_mut()
+        .add_logical_justification(d, "B_D".to_string(), vec![b]);
+
+    engine.retract(a).unwrap();
+    assert_alive(&engine, c, true);
+    assert_alive(&engine, d, true);
+
+    engine.retract(b).unwrap();
+    assert_alive(&engine, c, false);
+    assert_alive(&engine, d, false);
+}
+
+#[test]
+fn test_self_justifying_fact_is_retracted() {
+    let mut engine = IncrementalEngine::new();
+    let a = engine.insert_explicit("A".to_string(), TypedFacts::new());
+    let c = engine.insert_logical(
+        "C".to_string(),
+        TypedFacts::new(),
+        "A_C".to_string(),
+        vec![a],
+    );
+    engine
+        .tms_mut()
+        .add_logical_justification(c, "C_C".to_string(), vec![c]);
+
+    engine.retract(a).unwrap();
+    assert_alive(&engine, c, false);
+}
+
+#[test]
+fn test_explicit_fact_in_cycle_keeps_it_alive() {
+    let (mut engine, a, c, d) = engine_with_cycle();
+    engine.tms_mut().add_explicit_justification(d);
+
+    engine.retract(a).unwrap();
+    assert_alive(&engine, c, true);
+    assert_alive(&engine, d, true);
+}
+
+#[test]
+fn test_premise_unknown_to_tms_counts_as_support() {
+    let mut tms = TruthMaintenanceSystem::new();
+    let (a, b, c) = (FactHandle::new(1), FactHandle::new(2), FactHandle::new(3));
+    tms.add_logical_justification(c, "A_C".to_string(), vec![a]);
+    tms.add_logical_justification(c, "B_C".to_string(), vec![b]);
+
+    assert!(tms.retract_with_cascade(a).is_empty());
+    assert!(tms.has_valid_justification(c));
+    assert_eq!(tms.retract_with_cascade(b), vec![c]);
+    assert!(!tms.has_valid_justification(c));
+}
+
+#[test]
+fn test_long_chain_cascades_in_order_without_overflowing_the_stack() {
+    let mut tms = TruthMaintenanceSystem::new();
+    let facts: Vec<_> = (0..50_000).map(FactHandle::new).collect();
+    tms.add_explicit_justification(facts[0]);
+    for pair in facts.windows(2) {
+        tms.add_logical_justification(pair[1], "Next".to_string(), vec![pair[0]]);
+    }
+
+    assert!(tms.has_valid_justification(facts[facts.len() - 1]));
+    assert_eq!(tms.retract_with_cascade(facts[0]), facts[1..]);
 }
